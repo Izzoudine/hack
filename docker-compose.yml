@@ -1,0 +1,94 @@
+version: '3.7'
+
+networks:
+  mojaloop-itk-net:
+    name: mojaloop-itk-net
+    driver: bridge
+
+services:
+
+  # SDK Scheme Adapter utilisé pour les tests de charge
+  mojaloop-connector-load-test:
+    networks:
+      - mojaloop-itk-net
+    image: mojaloop/sdk-scheme-adapter:latest
+    env_file: ./mojaloop-connector-load-test.env
+    ports:
+      - "4041:4000"  # inbound Mojaloop API exposé vers l'hôte
+      - "4001:4001"  # outbound DFSP API exposé vers l'hôte
+      - "4002:4002"
+      - "9229:9229"
+    depends_on:
+      - redis
+      - ml-testing-toolkit
+    command: yarn nx run modules-api-svc:start
+    volumes:
+      - ./secrets:/opt/app/secrets
+    healthcheck:
+      test: [ "CMD", "curl", "-f", "http://localhost:4001" ]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+
+  # Redis pour le cache du SDK
+  redis:
+    networks:
+      - mojaloop-itk-net
+    image: "redis:6.2.4-alpine"
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: [ "CMD", "sh", "-c", "redis-cli", "ping" ]
+      timeout: 20s
+      retries: 10
+      start_period: 40s
+      interval: 30s
+
+  # k6 pour injecter la charge via l’API outbound du SDK
+  k6:
+    image: grafana/k6
+    networks:
+      - mojaloop-itk-net
+    depends_on:
+      - mojaloop-connector-load-test
+    volumes:
+      - ./k6-load-test-script.js:/scripts/k6-load-test-script.js
+    entrypoint: ["k6", "run", "/scripts/k6-load-test-script.js"]
+
+  # Mojaloop Testing Toolkit (simule le hub / services Mojaloop)
+  ml-testing-toolkit:
+    networks:
+      mojaloop-itk-net:
+        aliases:
+          - ttkhubsim          # important: utilisé par le SDK via l'ENV
+    image: node:18-alpine
+    working_dir: /app
+    command: sh -c "node mock-hub-server.js & node ttk-api-server.js"
+    volumes:
+      - ./configs/mock-hub-server.js:/app/mock-hub-server.js:ro
+      - ./configs/ttk-api-server.js:/app/ttk-api-server.js:ro
+    ports:
+      - "4040:4040"           # API TTK vers l'hôte
+      - "5050:5050"           # API interne TTK (pour l'UI)
+    environment:
+      - HUB_ONLY_MODE=true
+      - DFSP_HOST=http://20.199.136.163
+      - DFSP_PORT=4000
+
+  # UI du Testing Toolkit
+  ml-testing-toolkit-ui:
+    image: mojaloop/ml-testing-toolkit-ui:v15.1.3
+    networks:
+      - mojaloop-itk-net
+    ports:
+      - "6060:6060"
+    volumes:
+      - ./configs/nginx-main.conf:/etc/nginx/nginx.conf:ro
+      - ./configs/start-ui.sh:/start-ui.sh:ro
+    environment:
+      - API_BASE_URL=http://localhost:5050
+      - AUTH_ENABLED=FALSE
+    command:
+      - sh
+      - /start-ui.sh
